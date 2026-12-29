@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import { api } from '../services/remote/api';
 import { fieldIdFromRow } from '../services/remote/sync';
+import { inviteExpiryFrom, normaliseEmail } from './invites';
 import type { BirdProgress, FieldId } from '../types';
 
 export interface Profile {
@@ -17,6 +18,7 @@ export interface SentInvite {
   token: string;
   toEmail: string;
   createdAt: string;
+  expiresAt: string;
 }
 
 export interface InviteDetails {
@@ -72,7 +74,7 @@ export async function getMyFriends(userId: string): Promise<Friend[]> {
 export async function getSentInvites(userId: string): Promise<SentInvite[]> {
   const { data } = await supabase
     .from('friend_invites')
-    .select('token, to_email, created_at')
+    .select('token, to_email, created_at, expires_at')
     .eq('from_user_id', userId)
     .eq('status', 'pending')
     .order('created_at', { ascending: false });
@@ -80,6 +82,7 @@ export async function getSentInvites(userId: string): Promise<SentInvite[]> {
     token: d.token,
     toEmail: d.to_email,
     createdAt: d.created_at,
+    expiresAt: d.expires_at,
   }));
 }
 
@@ -124,15 +127,20 @@ export async function sendInvite(
   // Write invite record to Supabase
   const { data: invite, error } = await supabase
     .from('friend_invites')
-    .insert({ from_user_id: userId, from_display_name: fromDisplayName, to_email: toEmail })
+    .insert({ from_user_id: userId, from_display_name: fromDisplayName, to_email: normaliseEmail(toEmail) })
     .select('token')
     .single();
   if (error || !invite) return { ok: false, error: error?.message ?? 'Failed to create invite' };
 
-  // Ask backend to send the email. It reads the recipient and sender from the invite itself.
+  const email = await emailInvite(invite.token);
+  return email.ok ? email : { ok: false, error: `Invite saved but email could not be sent: ${email.error}` };
+}
+
+/** Asks the backend to email an invite. It reads the recipient and sender from the invite itself. */
+async function emailInvite(token: string): Promise<{ ok: boolean; error?: string }> {
   try {
     const { data: { session } } = await supabase.auth.getSession();
-    await api.post('/friends/send-invite-email', { token: invite.token }, {
+    await api.post('/friends/send-invite-email', { token }, {
       headers: { Authorization: `Bearer ${session?.access_token ?? ''}` },
     });
     return { ok: true };
@@ -145,8 +153,34 @@ export async function sendInvite(
     } else if (err instanceof Error) {
       detail = err.message;
     }
-    return { ok: false, error: `Invite saved but email could not be sent: ${detail}` };
+    return { ok: false, error: detail };
   }
+}
+
+/**
+ * Emails a pending invite again with a fresh expiry. The token stays the same, so earlier links work too.
+ * Also fixes the address on invites saved before addresses were normalised, so the recipient can see them.
+ */
+export async function resendInvite({ token, toEmail }: Pick<SentInvite, 'token' | 'toEmail'>): Promise<{ ok: boolean; error?: string }> {
+  const { data, error } = await supabase
+    .from('friend_invites')
+    .update({ expires_at: inviteExpiryFrom(new Date()), to_email: normaliseEmail(toEmail) })
+    .eq('token', token)
+    .eq('status', 'pending')
+    .select('token');
+  if (error) return { ok: false, error: error.message };
+  if (!data?.length) return { ok: false, error: 'This invite is no longer pending. It may have been accepted or declined.' };
+
+  const email = await emailInvite(token);
+  return email.ok ? email : { ok: false, error: `The email could not be sent: ${email.error}` };
+}
+
+/** Withdraws an invite the user sent. */
+export async function cancelInvite(token: string): Promise<{ ok: boolean; error?: string }> {
+  const { data, error } = await supabase.from('friend_invites').delete().eq('token', token).select('token');
+  if (error) return { ok: false, error: error.message };
+  if (!data?.length) return { ok: false, error: 'This invite is no longer pending. It may have been accepted or declined.' };
+  return { ok: true };
 }
 
 export async function declineInvite(token: string): Promise<void> {

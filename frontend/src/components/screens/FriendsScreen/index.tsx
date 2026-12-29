@@ -1,23 +1,17 @@
 import { useState, useEffect, useCallback } from 'react';
 import {
   ensureProfile, updateDisplayName, getMyFriends,
-  getSentInvites, sendInvite, acceptInvite, declineInvite, getReceivedPendingInvites,
-} from '../../lib/friends';
-import type { Profile, Friend, SentInvite, InviteDetails } from '../../lib/friends';
+  getSentInvites, sendInvite, resendInvite, acceptInvite, declineInvite, getReceivedPendingInvites,
+} from '../../../lib/friends';
+import type { Profile, Friend, SentInvite, InviteDetails } from '../../../lib/friends';
+import { findInviteTo } from '../../../lib/invites';
+import { PendingInvites } from './PendingInvites';
 
 interface Props {
   userId: string | null;
   userEmail: string | null;
   onBack: () => void;
   onViewFriendLifeList: (friendUserId: string, displayName: string) => void;
-}
-
-function timeAgo(iso: string): string {
-  const secs = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (secs < 60) return 'just now';
-  if (secs < 3600) return `${Math.floor(secs / 60)}m ago`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)}h ago`;
-  return `${Math.floor(secs / 86400)}d ago`;
 }
 
 export function FriendsScreen({ userId, userEmail, onBack, onViewFriendLifeList }: Props) {
@@ -81,17 +75,28 @@ export function FriendsScreen({ userId, userEmail, onBack, onViewFriendLifeList 
     await declineInvite(token);
   }
 
+  /** Quietly refreshes sent invites, and friends too in case one was accepted meanwhile. */
+  function refreshInvites() {
+    if (!userId) return;
+    Promise.all([getSentInvites(userId), getMyFriends(userId)])
+      .then(([s, f]) => { setSentInvites(s); setFriends(f); })
+      .catch(() => {});
+  }
+
   async function handleSendInvite(e: React.FormEvent) {
     e.preventDefault();
     if (!userId || !profile || !inviteEmail.trim()) return;
     setSending(true);
     setSendMsg('');
     try {
-      const result = await sendInvite(userId, profile.display_name, inviteEmail.trim());
+      // An address with an invite already waiting gets that one again instead of a duplicate.
+      const existing = findInviteTo(await getSentInvites(userId), inviteEmail);
+      const result = existing
+        ? await resendInvite(existing)
+        : await sendInvite(userId, profile.display_name, inviteEmail);
       if (result.ok) {
         setSendMsg(`Invite sent to ${inviteEmail.trim()}!`);
         setInviteEmail('');
-        getSentInvites(userId).then(setSentInvites);
       } else {
         setSendMsg(result.error ?? 'Failed to send invite');
       }
@@ -99,6 +104,7 @@ export function FriendsScreen({ userId, userEmail, onBack, onViewFriendLifeList 
       setSendMsg('Failed to send invite');
     } finally {
       setSending(false);
+      refreshInvites(); // also after a failure: the invite may be saved even though its email wasn't sent
     }
   }
 
@@ -273,21 +279,7 @@ export function FriendsScreen({ userId, userEmail, onBack, onViewFriendLifeList 
           )}
 
           {/* Pending sent invites */}
-          {!loading && sentInvites.length > 0 && (
-            <div className="bg-white rounded-xl border border-slate-200 p-4">
-              <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-3">
-                Pending Invites ({sentInvites.length})
-              </p>
-              <ul className="space-y-2">
-                {sentInvites.map(inv => (
-                  <li key={inv.token} className="flex items-center justify-between text-sm">
-                    <span className="text-slate-700">{inv.toEmail}</span>
-                    <span className="text-slate-400 text-xs">{timeAgo(inv.createdAt)}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
+          {!loading && <PendingInvites invites={sentInvites} onChanged={refreshInvites} />}
 
           {loading && (
             <div className="text-sm text-slate-400 text-center pt-8">Loading…</div>
