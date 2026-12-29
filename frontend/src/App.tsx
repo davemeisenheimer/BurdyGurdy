@@ -194,7 +194,7 @@ export default function App() {
     sessionInitialMasteredRef,
   } = useNotifications({ user, screen, onViewNotifications: () => setScreen('notifications') });
 
-  const isAdmin = user?.user_metadata?.is_admin === true;
+  const isAdmin = user?.app_metadata?.is_admin === true;
   // The learning mode rounds are actually played in: Life List Selections override the user's setting.
   const roundMode   = effectiveMode(config.mode, selectionPrefs.selectionMode);
   const roundConfig = useMemo(() => ({ ...config, mode: roundMode }), [config, roundMode]);

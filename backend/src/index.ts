@@ -12,11 +12,15 @@ import feedbackRouter from './routes/feedback';
 import mailoutRouter from './routes/mailout';
 import idTipRouter from './routes/idTip';
 import { requestTiming } from './lib/requestTiming';
+import { securityHeaders } from './lib/securityHeaders';
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT ?? 3001;
+
+app.disable('x-powered-by');
+app.use(securityHeaders);
 
 const allowedOrigins = (process.env.CORS_ORIGIN ?? 'http://localhost:5173').split(',').map(s => s.trim());
 app.use(cors({ origin: allowedOrigins }));

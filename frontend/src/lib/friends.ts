@@ -129,13 +129,11 @@ export async function sendInvite(
     .single();
   if (error || !invite) return { ok: false, error: error?.message ?? 'Failed to create invite' };
 
-  // Ask backend to send the email
+  // Ask backend to send the email. It reads the recipient and sender from the invite itself.
   try {
-    await api.post('/friends/send-invite-email', {
-      token: invite.token,
-      toEmail,
-      fromDisplayName,
-      appUrl: window.location.origin,
+    const { data: { session } } = await supabase.auth.getSession();
+    await api.post('/friends/send-invite-email', { token: invite.token }, {
+      headers: { Authorization: `Bearer ${session?.access_token ?? ''}` },
     });
     return { ok: true };
   } catch (err: unknown) {

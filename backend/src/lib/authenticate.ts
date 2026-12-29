@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import type { User } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from './supabase';
 import { classifyAuthFailure } from './authFailure';
+import { isAdminUser } from './adminRole';
 
 export type AdminClient = ReturnType<typeof getSupabaseAdmin>;
 
@@ -18,6 +19,17 @@ export async function authenticate(
   const token = req.headers.authorization?.startsWith('Bearer ')
     ? req.headers.authorization.slice(7)
     : null;
+  return authenticateToken(token, req, res, requireAdmin, logTag);
+}
+
+/** As `authenticate`, for a token that arrives some other way (sendBeacon can't set headers). */
+export async function authenticateToken(
+  token: string | null,
+  req: Request,
+  res: Response,
+  requireAdmin: boolean,
+  logTag: string,
+): Promise<{ admin: AdminClient; caller: User } | null> {
   if (!token) { res.status(401).json({ error: 'Missing auth token' }); return null; }
 
   let admin: AdminClient;
@@ -35,7 +47,7 @@ export async function authenticate(
     }
     return null;
   }
-  if (requireAdmin && caller.user_metadata?.is_admin !== true) {
+  if (requireAdmin && !isAdminUser(caller)) {
     res.status(403).json({ error: 'Forbidden' });
     return null;
   }

@@ -1,178 +1,105 @@
 import { Router } from 'express';
+import type { Response } from 'express';
 import { Resend } from 'resend';
-import { getSupabaseAdmin } from '../lib/supabase';
-
-/** Decode a JWT payload without verifying the signature. Returns null if malformed or expired. */
-function decodeJwt(jwt: string): { sub?: string; exp?: number } | null {
-  try {
-    const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
-    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
-    return payload;
-  } catch {
-    return null;
-  }
-}
+import { authenticate, authenticateToken } from '../lib/authenticate';
+import type { AdminClient } from '../lib/authenticate';
+import { validateFriendNotification, canEmailInvite, buildInviteEmail } from '../lib/friends';
+import type { InviteRow } from '../lib/friends';
+import { createRateLimiter } from '../lib/idTip';
 
 const router = Router();
 
-// POST /api/friends/send-invite-email
-// Sends a friend invite email via Resend.
-// Called by the frontend after it has written the invite record to Supabase.
-router.post('/send-invite-email', async (req, res) => {
-  const { token, toEmail, fromDisplayName, appUrl } = req.body as {
-    token: string;
-    toEmail: string;
-    fromDisplayName: string;
-    appUrl: string;
-  };
+const allowInvite = createRateLimiter(10, 60 * 60 * 1000); // per user per hour
+const allowNotify = createRateLimiter(30, 10 * 60 * 1000); // per user per 10 minutes
 
-  if (!token || !toEmail || !fromDisplayName || !appUrl) {
-    return res.status(400).json({ error: 'Missing required fields' });
-  }
+async function displayNameOf(admin: AdminClient, userId: string): Promise<string> {
+  const { data } = await admin.from('profiles').select('display_name').eq('id', userId).maybeSingle();
+  return (data as { display_name: string | null } | null)?.display_name ?? 'A friend';
+}
+
+// POST /api/friends/send-invite-email   { token }
+// Emails an invite the signed-in caller has already written to Supabase. The recipient, sender name
+// and link all come from our side, so this can't be used to send arbitrary mail.
+router.post('/send-invite-email', async (req, res) => {
+  const auth = await authenticate(req, res, false, 'friend-invite');
+  if (!auth) return;
+  const { admin, caller } = auth;
+
+  const token = req.body?.token;
+  if (typeof token !== 'string' || !token) return res.status(400).json({ error: 'Missing required fields' });
 
   const apiKey = process.env.RESEND_API_KEY;
   const fromEmail = process.env.RESEND_FROM_EMAIL ?? 'onboarding@resend.dev';
-
   if (!apiKey) {
     console.error('RESEND_API_KEY not set');
     return res.status(500).json({ error: 'Email service not configured' });
   }
 
-  const inviteUrl = `${appUrl}?invite=${token}`;
-  const resend = new Resend(apiKey);
+  const { data, error: inviteErr } = await admin.from('friend_invites')
+    .select('token, from_user_id, to_email, status, expires_at').eq('token', token).maybeSingle();
+  if (inviteErr) console.error('[friend-invite] lookup:', inviteErr.message);
+  const invite = data as InviteRow | null;
+  if (!canEmailInvite(invite, caller.id, new Date())) return res.status(404).json({ error: 'Invite not found' });
+  if (!allowInvite(caller.id)) return res.status(429).json({ error: 'Too many invites - try again later' });
 
   try {
-    await resend.emails.send({
+    const { error } = await new Resend(apiKey).emails.send({
       from: `BurdyGurdy <${fromEmail}>`,
-      to: toEmail,
-      subject: `${fromDisplayName} invited you to be friends on BurdyGurdy`,
-      text: `${fromDisplayName} has invited you to be friends on BurdyGurdy - the bird identification quiz app.\n\nAccept the invite here:\n${inviteUrl}\n\nThis invite expires in 7 days. If you don't have a BurdyGurdy account yet, you'll be able to create one when you click the link above.\n\nIf you didn't expect this email, you can safely ignore it.`,
-      html: `
-        <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
-          <h2 style="color: #2d6a4f;">You've been invited to BurdyGurdy!</h2>
-          <p><strong>${fromDisplayName}</strong> wants to be friends with you on BurdyGurdy - the bird identification quiz app.</p>
-          <p style="margin: 24px 0;">
-            <a href="${inviteUrl}"
-               style="background: #2d6a4f; color: white; padding: 12px 24px; border-radius: 8px; text-decoration: none; font-weight: bold;">
-              Accept Friend Request
-            </a>
-          </p>
-          <p style="color: #666; font-size: 13px;">
-            This invite expires in 7 days. If you don't have a BurdyGurdy account yet,
-            you'll be able to create one when you click the link above.
-          </p>
-          <p style="color: #999; font-size: 12px;">
-            If you didn't expect this email, you can safely ignore it.
-          </p>
-        </div>
-      `,
+      to: invite.to_email,
+      ...buildInviteEmail({
+        fromDisplayName: await displayNameOf(admin, caller.id),
+        token: invite.token,
+        baseUrl: process.env.PUBLIC_APP_URL ?? 'https://burdygurdy.com',
+      }),
     });
+    if (error) throw new Error(error.message);
     res.json({ ok: true });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    console.error('Resend error:', message);
-    res.status(500).json({ error: `Failed to send email: ${message}` });
+    console.error('Resend error:', err instanceof Error ? err.message : String(err));
+    res.status(500).json({ error: 'Failed to send email' });
   }
 });
 
-// POST /api/friends/notify
-// Fan-out: inserts one notification row per friend of the authenticated caller.
-router.post('/notify', async (req, res) => {
-  const authHeader = req.headers.authorization;
-  if (!authHeader?.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Missing auth token' });
-  }
-  const token = authHeader.slice(7);
+/** Inserts one notification row per friend of the (verified) sender. */
+async function notifyFriendsOf(admin: AdminClient, userId: string, body: unknown, res: Response) {
+  const parsed = validateFriendNotification(body);
+  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+  if (!allowNotify(userId)) return res.status(429).json({ error: 'Too many notifications - try again later' });
 
-  const payload = decodeJwt(token);
-  if (!payload?.sub) return res.status(401).json({ error: 'Invalid token' });
-  const userId = payload.sub;
-
-  let admin;
-  try { admin = getSupabaseAdmin(); }
-  catch (e) { return res.status(500).json({ error: (e as Error).message }); }
-
-  const { type, data } = req.body as { type: string; data: Record<string, unknown> };
-  if (!type) return res.status(400).json({ error: 'type is required' });
-
-  // Get sender's display name from profiles
-  const { data: profile } = await admin
-    .from('profiles')
-    .select('display_name')
-    .eq('id', userId)
-    .single();
-  const displayName: string = (profile as { display_name: string } | null)?.display_name
-    ?? 'A friend';
-
-  // Look up friends
   const { data: friendships } = await admin
     .from('friendships')
     .select('user_id_a, user_id_b')
     .or(`user_id_a.eq.${userId},user_id_b.eq.${userId}`);
-
   if (!friendships?.length) return res.json({ ok: true, notified: 0 });
 
-  const friendIds = (friendships as Array<{ user_id_a: string; user_id_b: string }>)
-    .map(f => f.user_id_a === userId ? f.user_id_b : f.user_id_a);
-
-  const rows = friendIds.map(recipientId => ({
-    recipient_user_id:   recipientId,
+  const displayName = await displayNameOf(admin, userId);
+  const rows = (friendships as Array<{ user_id_a: string; user_id_b: string }>).map(f => ({
+    recipient_user_id:   f.user_id_a === userId ? f.user_id_b : f.user_id_a,
     sender_user_id:      userId,
     sender_display_name: displayName,
-    type,
-    data: data ?? {},
+    type:                parsed.value.type,
+    data:                parsed.value.data,
   }));
 
   const { error } = await admin.from('notifications').insert(rows);
   if (error) return res.status(500).json({ error: error.message });
+  return res.json({ ok: true, notified: rows.length });
+}
 
-  return res.json({ ok: true, notified: friendIds.length });
+// POST /api/friends/notify
+// Fan-out: inserts one notification row per friend of the authenticated caller.
+router.post('/notify', async (req, res) => {
+  const auth = await authenticate(req, res, false, 'friend-notify');
+  if (auth) await notifyFriendsOf(auth.admin, auth.caller.id, req.body, res);
 });
 
 // POST /api/friends/notify-beacon
 // Beacon variant of /notify - accepts the auth token in the request body so it
 // can be called from navigator.sendBeacon() (which cannot set custom headers).
 router.post('/notify-beacon', async (req, res) => {
-  const { type, data, token } = req.body as { type: string; data: Record<string, unknown>; token: string };
-  if (!type || !token) return res.status(400).json({ error: 'type and token are required' });
-
-  const payload = decodeJwt(token);
-  if (!payload?.sub) return res.status(401).json({ error: 'Invalid token' });
-  const userId = payload.sub;
-
-  let admin;
-  try { admin = getSupabaseAdmin(); }
-  catch (e) { return res.status(500).json({ error: (e as Error).message }); }
-
-  const { data: profile } = await admin
-    .from('profiles')
-    .select('display_name')
-    .eq('id', userId)
-    .single();
-  const displayName: string = (profile as { display_name: string } | null)?.display_name ?? 'A friend';
-
-  const { data: friendships } = await admin
-    .from('friendships')
-    .select('user_id_a, user_id_b')
-    .or(`user_id_a.eq.${userId},user_id_b.eq.${userId}`);
-
-  if (!friendships?.length) return res.json({ ok: true, notified: 0 });
-
-  const friendIds = (friendships as Array<{ user_id_a: string; user_id_b: string }>)
-    .map(f => f.user_id_a === userId ? f.user_id_b : f.user_id_a);
-
-  const rows = friendIds.map(recipientId => ({
-    recipient_user_id:   recipientId,
-    sender_user_id:      userId,
-    sender_display_name: displayName,
-    type,
-    data: data ?? {},
-  }));
-
-  const { error } = await admin.from('notifications').insert(rows);
-  if (error) return res.status(500).json({ error: error.message });
-
-  return res.json({ ok: true, notified: friendIds.length });
+  const token = typeof req.body?.token === 'string' ? req.body.token : null;
+  const auth = await authenticateToken(token, req, res, false, 'friend-notify');
+  if (auth) await notifyFriendsOf(auth.admin, auth.caller.id, req.body, res);
 });
 
 export default router;

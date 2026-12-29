@@ -11,6 +11,8 @@ import {
 import { getTaxonomy } from '../services/ebird';
 import { escapeHtml } from '../lib/feedback';
 import { authenticate } from '../lib/authenticate';
+import { isAdminUser } from '../lib/adminRole';
+import { findSpeciesNames } from '../lib/speciesNames';
 import { generateIdTip, idTipsConfigured } from '../services/idTipModel';
 import { loadStoredTip, saveStoredTip, loadTipRecord, saveCuratedTip, listAllTips, listReportKeys } from '../services/idTipStore';
 import { getSpeciesPhotoUrls } from '../services/macaulay';
@@ -38,6 +40,7 @@ const router = Router();
 
 const TIP_TTL_MS = 24 * 60 * 60 * 1000; // hot copy in memory; the table is the record
 const allow = createRateLimiter(30, 10 * 60 * 1000); // 30 new tips per IP per 10 minutes
+const allowReport = createRateLimiter(30, 60 * 60 * 1000); // per user per hour - each one emails the admins
 const inflight = new Map<string, Promise<string | null>>();
 
 function displayNameOf(user: User): string {
@@ -77,15 +80,19 @@ router.post('/', async (req, res) => {
     if (!pending) {
       if (!allow(req.ip ?? 'unknown')) return res.status(429).json({ error: 'Too many tip requests - try again later' });
 
-      const photos = await getSpeciesPhotoUrls(r.speciesCode, r.comName, r.sciName);
+      // The tip is stored for everyone, so it must be written about the official names, not the client's.
+      const names = findSpeciesNames(await getTaxonomy(), r.speciesCode);
+      if (!names) return res.status(404).json({ error: 'Unknown species' });
+      const official = { ...r, ...names };
+      const photos = await getSpeciesPhotoUrls(r.speciesCode, names.comName, names.sciName);
       if (!photoBelongsToSpecies(r.photoUrl, photos)) {
         return res.status(404).json({ error: 'Photo not found for this species' });
       }
-      pending = generateIdTip(r)
+      pending = generateIdTip(official)
         .then(async tip => {
           if (tip) {
             cache.set(key, tip, TIP_TTL_MS);
-            await saveStoredTip(r, tip);
+            await saveStoredTip(official, tip);
           }
           return tip;
         })
@@ -111,6 +118,7 @@ router.post('/report', async (req, res) => {
 
   const parsed = validateIdTipReport(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+  if (!allowReport(caller.id)) return res.status(429).json({ error: 'Too many reports - try again later' });
   const rep = parsed.value;
 
   const tip = await currentTip(rep);
@@ -143,7 +151,7 @@ router.post('/report', async (req, res) => {
   (async () => {
     try {
       const { data: usersPage } = await admin.auth.admin.listUsers({ perPage: 1000 });
-      const adminUsers = (usersPage?.users ?? []).filter(u => u.user_metadata?.is_admin === true);
+      const adminUsers = (usersPage?.users ?? []).filter(isAdminUser);
       const mail = getResend();
       const issue = ID_TIP_ISSUE_LABELS[rep.issueType];
 

@@ -1,7 +1,7 @@
 /**
  * Admin-only Supabase operations for the curation panel.
  * These calls succeed only when the signed-in user has is_admin: true in their
- * Supabase user metadata, enforced by RLS on the media_reports tables.
+ * Supabase app_metadata (writable only by the service role), enforced by RLS on the media_reports tables.
  */
 import { supabase } from './supabase';
 import { api } from '../services/remote/api';

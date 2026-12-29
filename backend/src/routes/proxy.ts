@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import type { Response } from 'express';
 import axios from 'axios';
+import { parseProxyUrl, assertRedirectAllowed, safeAudioType, safeImageType } from '../lib/proxyPolicy';
 
 const router = Router();
 
@@ -84,21 +85,10 @@ function pipeWithLimits(
  * service worker cache the image for 7 days.
  */
 router.get('/sono', async (req, res) => {
-  const url = req.query.url as string;
+  if (!req.query.url) return res.status(400).json({ error: 'Missing url parameter' });
 
-  if (!url) return res.status(400).json({ error: 'Missing url parameter' });
-
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return res.status(400).json({ error: 'Invalid url' });
-  }
-
-  // Security: only proxy xeno-canto.org spectrogram URLs
-  if (!parsed.hostname.endsWith('xeno-canto.org')) {
-    return res.status(403).json({ error: 'URL not allowed' });
-  }
+  const url = parseProxyUrl(req.query.url)?.href;
+  if (!url) return res.status(403).json({ error: 'URL not allowed' });
 
   const controller = new AbortController();
   try {
@@ -111,20 +101,21 @@ router.get('/sono', async (req, res) => {
         'Accept':          'image/webp,image/apng,image/*,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       },
+      beforeRedirect: assertRedirectAllowed,
       timeout: 10_000,
     });
 
-    const contentType = upstream.headers['content-type'] ?? 'unknown';
-    console.log(`[proxy/sono] upstream ${upstream.status} content-type: ${contentType} - ${url}`);
+    console.log(`[proxy/sono] upstream ${upstream.status} content-type: ${upstream.headers['content-type'] ?? 'unknown'} - ${url}`);
 
-    if (!contentType.startsWith('image/')) {
+    const contentType = safeImageType(upstream.headers['content-type']);
+    if (!contentType) {
+      upstream.data.destroy();
       console.error(`[proxy/sono] upstream returned non-image content (Cloudflare challenge?)`);
       return res.status(502).json({ error: 'Upstream did not return an image' });
     }
 
     res.set('Content-Type', contentType);
     res.set('Cache-Control', 'public, max-age=604800');
-    res.set('X-Content-Type-Options', 'nosniff');
     pipeWithLimits(upstream.data, controller, res, 'proxy/sono', url);
   } catch (err) {
     const e = err as { response?: { status: number } };
@@ -143,20 +134,10 @@ router.get('/sono', async (req, res) => {
  * Server-side fetches have no CORS restrictions.
  */
 router.get('/audio', async (req, res) => {
-  const url = req.query.url as string;
+  if (!req.query.url) return res.status(400).json({ error: 'Missing url parameter' });
 
-  if (!url) return res.status(400).json({ error: 'Missing url parameter' });
-
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return res.status(400).json({ error: 'Invalid url' });
-  }
-
-  if (!parsed.hostname.endsWith('xeno-canto.org')) {
-    return res.status(403).json({ error: 'URL not allowed' });
-  }
+  const url = parseProxyUrl(req.query.url)?.href;
+  if (!url) return res.status(403).json({ error: 'URL not allowed' });
 
   const controller = new AbortController();
   // Client gave up before xeno-canto even responded: cancel the upstream request too.
@@ -173,16 +154,23 @@ router.get('/audio', async (req, res) => {
         'Accept-Language': 'en-US,en;q=0.9',
       },
       maxRedirects: 5,
+      beforeRedirect: assertRedirectAllowed,
       timeout: 15_000,
     });
 
     console.log(`[proxy/audio] upstream ${upstream.status} content-type: ${upstream.headers['content-type'] ?? 'unknown'} - ${url}`);
-    res.set('Content-Type', upstream.headers['content-type'] ?? 'audio/mpeg');
+    const contentType = safeAudioType(upstream.headers['content-type']);
+    if (!contentType) {
+      console.error('[proxy/audio] upstream returned non-audio content');
+      upstream.data.destroy();
+      return res.status(502).json({ error: 'Upstream did not return audio' });
+    }
+    res.set('Content-Type', contentType);
     res.set('Cache-Control', 'public, max-age=604800');
     // Pass Content-Length so the browser can estimate seekable range (needed for
     // VBR MP3s that report duration=Infinity until fully buffered).
     if (upstream.headers['content-length']) {
-      res.set('Content-Length', upstream.headers['content-length']);
+      res.set('Content-Length', String(upstream.headers['content-length']));
     }
     res.off('close', abortIfClientGone);
     pipeWithLimits(upstream.data, controller, res, 'proxy/audio', url);

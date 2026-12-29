@@ -14,19 +14,14 @@ import { getSupabaseAdmin } from '../lib/supabase';
 import { classifyUpstreamError, identifyUpstreamService } from '../lib/upstreamError';
 import { parseRetryAfterMs } from '../lib/hostGate';
 import { USER_AGENT } from '../lib/userAgent';
-
-/** Decode a JWT payload without verifying the signature. Returns null on failure or expiry. */
-function decodeJwt(jwt: string): { sub?: string; exp?: number } | null {
-  try {
-    const payload = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString());
-    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) return null;
-    return payload;
-  } catch {
-    return null;
-  }
-}
+import { authenticate } from '../lib/authenticate';
+import { isAdminUser } from '../lib/adminRole';
+import { findSpeciesNames } from '../lib/speciesNames';
+import { validateMediaReport, buildMediaReportEmail, buildReportResolvedEmail } from '../lib/mediaReport';
+import { createRateLimiter } from '../lib/idTip';
 
 const router = Router();
+const allowReport = createRateLimiter(30, 60 * 60 * 1000); // per user per hour - each one emails the admins
 
 async function getBannedAudioUrls(): Promise<Set<string>> {
   const CACHE_KEY = 'birds:banned-audio';
@@ -232,17 +227,19 @@ router.get('/all-species', async (req, res) => {
   }
 });
 
-// GET /api/birds/info/:speciesCode?sciName=...&comName=...
+// GET /api/birds/info/:speciesCode
+// Names come from the taxonomy, never the caller: the result is cached for everyone.
 // Returns rich bird metadata: Wikipedia extract, conservation status, recordings, photos.
 router.get('/info/:speciesCode', async (req, res) => {
-  const comName = req.query.comName ? String(req.query.comName) : '';
-  const sciName = req.query.sciName ? String(req.query.sciName) : comName;
-
   const cacheKey = `birdinfo:${req.params.speciesCode}`;
   const cached = cache.get<object>(cacheKey);
   if (cached) return res.json(cached);
 
   try {
+    const names = findSpeciesNames(await getTaxonomy(), req.params.speciesCode);
+    if (!names) return res.status(404).json({ error: 'Unknown species' });
+    const { comName, sciName } = names;
+
     const [wikipedia, rangeMap, recordings, photos, taxaRes] = await Promise.allSettled([
       getWikipediaSummary(sciName, comName),
       getWikipediaRangeMap(sciName, comName),
@@ -664,24 +661,25 @@ router.get('/recent/:speciesCode', async (req, res) => {
   }
 });
 
-// GET /api/birds/photo/:speciesCode?comName=American+Robin&sciName=Turdus+migratorius
+// GET /api/birds/photo/:speciesCode   (names come from the taxonomy - photos are stored for everyone)
 router.get('/photo/:speciesCode', async (req, res) => {
   try {
-    const comName = req.query.comName ? String(req.query.comName) : undefined;
-    const sciName = req.query.sciName ? String(req.query.sciName) : undefined;
-    const url = await getSpeciesPhotoUrl(req.params.speciesCode, comName, sciName);
+    const names = findSpeciesNames(await getTaxonomy(), req.params.speciesCode);
+    if (!names) return res.json({ url: null });
+    const url = await getSpeciesPhotoUrl(req.params.speciesCode, names.comName, names.sciName);
     res.json({ url });
   } catch {
     res.json({ url: null });
   }
 });
 
-// GET /api/birds/photos/:speciesCode?comName=...&sciName=...&forQuestion=true
+// GET /api/birds/photos/:speciesCode?forQuestion=true
 // Returns photo URLs for the species. forQuestion=true applies appearance-only filtering.
 router.get('/photos/:speciesCode', async (req, res) => {
   try {
-    const comName = req.query.comName ? String(req.query.comName) : undefined;
-    const sciName = req.query.sciName ? String(req.query.sciName) : undefined;
+    const names = findSpeciesNames(await getTaxonomy(), req.params.speciesCode);
+    if (!names) return res.json({ primary: null, optional: [], unavailable: true });
+    const { comName, sciName } = names;
     const forQuestion = req.query.forQuestion === 'true';
     const photos = forQuestion
       ? await getSpeciesPhotoUrlsForQuestion(req.params.speciesCode, comName, sciName)
@@ -697,20 +695,17 @@ router.get('/photos/:speciesCode', async (req, res) => {
 // POST /api/birds/report-media
 // Submits a media error report. Requires authentication.
 router.post('/report-media', async (req, res) => {
-  const { url, mediaType, service, speciesCode, comName, issueType, wrongBird, description, regionCode, notifyEmail, imageKey } = req.body ?? {};
-  if (!url || !mediaType || !speciesCode || !comName || !issueType) {
-    return res.status(400).json({ error: 'Missing required fields' });
-  }
+  const auth = await authenticate(req, res, false, 'report-media');
+  if (!auth) return;
+  const { admin, caller } = auth;
+  const reporterId = caller.id;
 
-  const token = req.headers.authorization?.startsWith('Bearer ')
-    ? req.headers.authorization.slice(7)
-    : null;
-  const reporterId = token ? (decodeJwt(token)?.sub ?? null) : null;
-  if (!reporterId) return res.status(401).json({ error: 'Authentication required to submit reports' });
+  const parsed = validateMediaReport(req.body);
+  if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+  if (!allowReport(reporterId)) return res.status(429).json({ error: 'Too many reports - try again later' });
+  const { url, mediaType, service, speciesCode, comName, issueType, wrongBird, description, regionCode, notifyEmail, imageKey } = parsed.value;
 
   try {
-    const admin = getSupabaseAdmin();
-
     // Find or create the media_reports row for this URL + species. Also match on
     // image_key when provided, since the same logical image (e.g. a Wikipedia photo)
     // can resolve to a different `url` string on different fetches - matching by url
@@ -738,7 +733,7 @@ router.post('/report-media', async (req, res) => {
     } else {
       const { data: created, error: createErr } = await admin
         .from('media_reports')
-        .insert({ url, media_type: mediaType, service: service ?? null, species_code: speciesCode, com_name: comName, status: 'pending', image_key: imageKey ?? null })
+        .insert({ url, media_type: mediaType, service, species_code: speciesCode, com_name: comName, status: 'pending', image_key: imageKey })
         .select('id')
         .single();
       if (createErr || !created) {
@@ -754,10 +749,10 @@ router.post('/report-media', async (req, res) => {
         report_id:    reportId,
         reporter_id:  reporterId,
         issue_type:   issueType,
-        wrong_bird:   wrongBird ?? null,
-        description:  description ?? null,
-        region_code:  regionCode ?? null,
-        notify_email: notifyEmail === true,
+        wrong_bird:   wrongBird,
+        description:  description,
+        region_code:  regionCode,
+        notify_email: notifyEmail,
       });
     if (subErr) {
       console.error('[report-media] create submission:', subErr.message);
@@ -769,26 +764,14 @@ router.post('/report-media', async (req, res) => {
     // Fire-and-forget: send in-app + email notifications to all admins
     (async () => {
       try {
-        // Resolve reporter display name
-        const { data: reporterData } = await admin.auth.admin.getUserById(reporterId);
         const reporterName: string =
-          (reporterData?.user?.user_metadata?.full_name as string | undefined) ??
-          (reporterData?.user?.user_metadata?.name      as string | undefined) ??
-          reporterData?.user?.email ?? 'A user';
+          (caller.user_metadata?.full_name as string | undefined) ??
+          (caller.user_metadata?.name      as string | undefined) ??
+          caller.email ?? 'A user';
 
         // Fetch all admin users
         const { data: usersPage } = await admin.auth.admin.listUsers({ perPage: 1000 });
-        const adminUsers = (usersPage?.users ?? []).filter(u => u.user_metadata?.is_admin === true);
-
-        const issueLabels: Record<string, string> = {
-          wrong_bird:   'wrong bird',
-          poor_quality: 'poor quality',
-          confusing:    'confusing',
-          nest:         'contains nest',
-          egg:          'contains egg',
-          other:        'other issue',
-        };
-        const issueLabel = issueLabels[issueType] ?? issueType;
+        const adminUsers = (usersPage?.users ?? []).filter(isAdminUser);
 
         const apiKey    = process.env.RESEND_API_KEY;
         const fromEmail = process.env.RESEND_FROM_EMAIL ?? 'onboarding@resend.dev';
@@ -808,16 +791,7 @@ router.post('/report-media', async (req, res) => {
             resend.emails.send({
               from:    `BurdyGurdy <${fromEmail}>`,
               to:      adminUser.email,
-              subject: `New ${mediaType} report for ${comName}`,
-              text:    `${reporterName} submitted a new ${mediaType} report for ${comName}.\n\nIssue: ${issueLabel}\n\nLog in and open the Curation panel to review it.`,
-              html: `
-                <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
-                  <h2 style="color: #2d6a4f;">New media report</h2>
-                  <p><strong>${reporterName}</strong> submitted a new <strong>${mediaType}</strong> report for <strong>${comName}</strong>.</p>
-                  <p>Issue: ${issueLabel}</p>
-                  <p style="color: #666; font-size: 13px;">Log in and open the Curation panel to review it.</p>
-                </div>
-              `,
+              ...buildMediaReportEmail({ reporterName, mediaType, comName, issueType }),
             }).catch(err => console.error('[report-media] email:', (err as Error).message));
           }
         }
@@ -836,18 +810,9 @@ router.post('/report-media', async (req, res) => {
 // Called by an admin after resolving a media report. Creates an in-app notification
 // (via service-role client to bypass RLS) and optionally sends an email.
 router.post('/report-resolved', async (req, res) => {
-  const token = req.headers.authorization?.startsWith('Bearer ')
-    ? req.headers.authorization.slice(7)
-    : null;
-  if (!token) return res.status(401).json({ error: 'Missing auth token' });
-
-  let admin: ReturnType<typeof getSupabaseAdmin>;
-  try { admin = getSupabaseAdmin(); }
-  catch (e) { return res.status(500).json({ error: (e as Error).message }); }
-
-  const { data: { user: caller }, error: authErr } = await admin.auth.getUser(token);
-  if (authErr || !caller) return res.status(401).json({ error: 'Invalid token' });
-  if (caller.user_metadata?.is_admin !== true) return res.status(403).json({ error: 'Forbidden' });
+  const auth = await authenticate(req, res, true, 'report-resolved');
+  if (!auth) return;
+  const { admin, caller } = auth;
 
   const { reporterUserId, reporterEmail, comName, mediaType, action, note, blockScope } = req.body ?? {};
   if (!reporterUserId || !comName || !mediaType || !action) {
@@ -890,17 +855,7 @@ router.post('/report-resolved', async (req, res) => {
       resend.emails.send({
         from:    `BurdyGurdy <${fromEmail}>`,
         to:      reporterEmail,
-        subject: 'Your BurdyGurdy report has been reviewed',
-        text:    `Your ${mediaType} report for ${comName} has been reviewed.\n\n${actionLabel}${note ? `\n\nNote from reviewer: ${note}` : ''}\n\nThank you for helping improve BurdyGurdy!`,
-        html: `
-          <div style="font-family: sans-serif; max-width: 480px; margin: 0 auto; padding: 24px;">
-            <h2 style="color: #2d6a4f;">Your report has been reviewed</h2>
-            <p>Your <strong>${mediaType}</strong> report for <strong>${comName}</strong> has been reviewed.</p>
-            <p>${actionLabel}</p>
-            ${note ? `<p><strong>Note from reviewer:</strong> ${note}</p>` : ''}
-            <p style="color: #666; font-size: 13px;">Thank you for helping improve BurdyGurdy!</p>
-          </div>
-        `,
+        ...buildReportResolvedEmail({ mediaType: String(mediaType), comName: String(comName), actionLabel, note: note ? String(note) : null }),
       }).catch(err => console.error('[report-resolved] email:', (err as Error).message));
     }
   }

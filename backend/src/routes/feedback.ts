@@ -2,6 +2,8 @@ import { Router } from 'express';
 import { Resend } from 'resend';
 import type { User } from '@supabase/supabase-js';
 import { authenticate } from '../lib/authenticate';
+import { isAdminUser } from '../lib/adminRole';
+import { createRateLimiter } from '../lib/idTip';
 import {
   validateFeedbackSubmission,
   validateFeedbackReply,
@@ -13,6 +15,7 @@ import {
 import type { FeedbackStatus } from '../lib/feedback';
 
 const router = Router();
+const allowFeedback = createRateLimiter(10, 60 * 60 * 1000); // per user per hour - each one emails the admins
 
 function displayNameOf(user: User): string {
   return (user.user_metadata?.full_name as string | undefined) ??
@@ -35,6 +38,7 @@ router.post('/', async (req, res) => {
 
   const parsed = validateFeedbackSubmission(req.body);
   if (!parsed.ok) return res.status(400).json({ error: parsed.error });
+  if (!allowFeedback(caller.id)) return res.status(429).json({ error: 'Too much feedback at once - please try again later' });
   const fb = parsed.value;
   const senderName = displayNameOf(caller);
 
@@ -60,7 +64,7 @@ router.post('/', async (req, res) => {
   (async () => {
     try {
       const { data: usersPage } = await admin.auth.admin.listUsers({ perPage: 1000 });
-      const adminUsers = (usersPage?.users ?? []).filter(u => u.user_metadata?.is_admin === true);
+      const adminUsers = (usersPage?.users ?? []).filter(isAdminUser);
       const mail  = getResend();
       const email = buildAdminFeedbackEmail({
         senderName, senderEmail: caller.email ?? null, category: fb.category, source: fb.source, message: fb.message,

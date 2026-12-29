@@ -1,28 +1,15 @@
 import { Router } from 'express';
-import { getSupabaseAdmin } from '../lib/supabase';
+import { authenticate } from '../lib/authenticate';
 
 const router = Router();
 
 // GET /api/admin/users
 // Returns all users with their progress stats.
-// Requires a valid Bearer token from a user with is_admin: true in their metadata.
+// Requires a valid Bearer token from a user with is_admin: true in their app_metadata.
 router.get('/users', async (req, res) => {
-  const token = req.headers.authorization?.startsWith('Bearer ')
-    ? req.headers.authorization.slice(7)
-    : null;
-  if (!token) return res.status(401).json({ error: 'Missing auth token' });
-
-  let admin: ReturnType<typeof getSupabaseAdmin>;
-  try { admin = getSupabaseAdmin(); }
-  catch (e) { return res.status(500).json({ error: (e as Error).message }); }
-
-  // Verify the token and check admin flag.
-  const { data: { user: caller }, error: authErr } = await admin.auth.getUser(token);
-  if (authErr || !caller) {
-    console.error('[admin] getUser failed:', authErr?.message ?? 'no user returned');
-    return res.status(401).json({ error: 'Invalid token', detail: authErr?.message });
-  }
-  if (caller.user_metadata?.is_admin !== true) return res.status(403).json({ error: 'Forbidden' });
+  const auth = await authenticate(req, res, true, 'admin');
+  if (!auth) return;
+  const { admin } = auth;
 
   type ProgressRow = { user_id: string; species_code: string; question_type: string; in_history: boolean };
 
