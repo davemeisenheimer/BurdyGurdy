@@ -10,6 +10,7 @@ import {
   PALETTE_AND_SM_RATIO, XC_FETCH_BATCH_SIZE, MASTERED_FLOOR_WEIGHT,
 } from '@birdygurdy/shared';
 import { buildCandidates, applyPaletteSMGuarantee, applyAffinityBoosts, pickFromPool, splitCandidates, otherPickTarget } from '../lib/candidateLogic';
+import { buildSelectionCandidates, pickSelectionRound } from '../lib/selectionRound';
 import { filterRecordings, weightedSampleByDuration } from '../lib/recordingFilter';
 import { selectDistractors, pickRandom } from '../lib/distractorLogic';
 import { classifyUpstreamError, identifyUpstreamService } from '../lib/upstreamError';
@@ -156,6 +157,7 @@ router.post('/questions', async (req, res) => {
       bannedAudioUrls      = [],
       birderLevel          = 'novice',
       speciesFilter        = [],
+      selectionKeys        = [],
     } = req.body;
 
     const bannedAudioSet = new Set<string>(bannedAudioUrls as string[]);
@@ -278,8 +280,16 @@ router.post('/questions', async (req, res) => {
 
     const palettePlusStrugglingMin = adaptiveMode ? Math.ceil(count * PALETTE_AND_SM_RATIO) : 0;
 
+    // Life List Selections rounds bypass the adaptive picking entirely: the frontend sends the exact
+    // bird + question type keys to ask, and they are dealt out evenly at random.
+    const isSelectionRound = (selectionKeys as string[]).length > 0;
+
     let picked: Candidate[];
-    if (adaptiveMode && palettePlusStrugglingMin > 0) {
+    if (isSelectionRound) {
+      picked = pickSelectionRound(
+        buildSelectionCandidates(selectionKeys as string[], taxMap, ORDER_COMMON_NAMES), count + 5,
+      );
+    } else if (adaptiveMode && palettePlusStrugglingMin > 0) {
       const { ruCandidates, smCandidates, otherCandidates } = splitCandidates(
         candidates, paletteKeySet, strugglingKeySet,
       );
@@ -486,7 +496,7 @@ router.post('/questions', async (req, res) => {
     });
 
     let finalQuestions: QuizQuestion[];
-    if (adaptiveMode && palettePlusStrugglingMin > 0) {
+    if (!isSelectionRound && adaptiveMode && palettePlusStrugglingMin > 0) {
       const ruValidCount = allValid.filter(q => paletteKeySet.has(`${q.speciesCode}:${q.type}`)).length;
       const smValidCount = allValid.filter(q => strugglingKeySet.has(`${q.speciesCode}:${q.type}`)).length;
       console.log(`[quiz] allValid: ${allValid.length}, ruValid: ${ruValidCount}, smValid: ${smValidCount}, target: ${palettePlusStrugglingMin}/${count}`);

@@ -7,7 +7,8 @@ import { AccountPill } from '../ui/AccountPill';
 import { HelpInfo } from '../ui/HelpInfo';
 import { DialogGeneric } from '../ui/DialogGeneric';
 import { TaxonomicSelectionView } from './TaxonomicSelectionView';
-import type { QuizConfigPrefs } from '../../lib/settings';
+import { EMPTY_SELECTION, selectionForTypes } from '../../lib/lifeListSelection';
+import type { LifeListSelection } from '../../lib/lifeListSelection';
 
 interface Props {
   initialConfig: QuizConfig;
@@ -24,9 +25,8 @@ interface Props {
   onAuthClick: () => void;
   onSignOut: () => void;
   onQuizPrefsChange: (prefs: { questionTypes: QuestionType[]; mode: GameMode; questionsPerRound: number; groupId: string; regionCode: string }) => void;
-  initialSelectionMode?: 'all' | 'custom';
-  initialSelectionPrefs?: Pick<QuizConfigPrefs, 'selectedSpeciesCodes' | 'selectedFamilies' | 'selectedOrders'>;
-  onSelectionChange: (prefs: { selectionMode: 'all' | 'custom'; selectedSpeciesCodes: string[]; selectedFamilies: string[]; selectedOrders: string[] }) => void;
+  initialSelection: LifeListSelection;
+  onSelectionChange: (selection: LifeListSelection) => void;
 }
 
 const QUESTION_TYPES: { value: QuestionType; label: string }[] = [
@@ -38,7 +38,7 @@ const QUESTION_TYPES: { value: QuestionType; label: string }[] = [
   { value: 'sono',   label: 'Spectrogram' },
 ];
 
-export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSightings, onSettings, onFriends, hasPendingInvites, onNotifications, hasUnreadNotifications, userEmail, onAuthClick, onSignOut, onQuizPrefsChange, initialSelectionMode, initialSelectionPrefs, onSelectionChange }: Props) {
+export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSightings, onSettings, onFriends, hasPendingInvites, onNotifications, hasUnreadNotifications, userEmail, onAuthClick, onSignOut, onQuizPrefsChange, initialSelection, onSelectionChange }: Props) {
   const [regionCode, setRegionCode] = useState(initialConfig.regionCode);
   const [selectedTypes, setSelectedTypes] = useState<QuestionType[]>(initialConfig.questionTypes);
   const [mode, setMode] = useState<GameMode>(initialConfig.mode);
@@ -47,7 +47,8 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
   const [showHelp, setShowHelp] = useState(false);
   const [showMap, setShowMap] = useState(false);
   const [showRandomWarning, setShowRandomWarning] = useState(false);
-  const [selectionMode, setSelectionMode] = useState<'all' | 'custom'>(initialSelectionMode ?? 'all');
+  const [selection, setSelection] = useState<LifeListSelection>(initialSelection);
+  const [flipNotice, setFlipNotice] = useState<string | null>(null);
   const [showSelectionView, setShowSelectionView] = useState(false);
 
   // Sync local state when config is updated externally (e.g. cloud download on sign-in)
@@ -60,8 +61,10 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
   }, [initialConfig]);
 
   useEffect(() => {
-    if (initialSelectionMode) setSelectionMode(initialSelectionMode);
-  }, [initialSelectionMode]);
+    setSelection(initialSelection);
+  }, [initialSelection]);
+
+  const usingSelections = selection.selectionMode === 'custom';
 
   const notify = (patch: Partial<{ questionTypes: QuestionType[]; mode: GameMode; questionsPerRound: number; regionCode: string }>) => {
     onQuizPrefsChange({
@@ -75,6 +78,13 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
       ? selectedTypes.length > 1 ? selectedTypes.filter(t => t !== type) : selectedTypes
       : [...selectedTypes, type];
     setSelectedTypes(next);
+    // App applies the same rule when it saves the new types; this keeps the screen in step.
+    const nextSelection = selectionForTypes(selection, next);
+    if (nextSelection.selectionMode !== selection.selectionMode) {
+      const madeFor = QUESTION_TYPES.filter(t => selection.selectionTypes.includes(t.value)).map(t => t.label).join(' + ');
+      setFlipNotice(`Switched to All Birds - your selections were made for ${madeFor}.`);
+    }
+    setSelection(nextSelection);
     notify({ questionTypes: next });
   };
 
@@ -83,8 +93,9 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
   };
 
   const handleSelectAllBirds = () => {
-    setSelectionMode('all');
-    onSelectionChange({ selectionMode: 'all', selectedSpeciesCodes: [], selectedFamilies: [], selectedOrders: [] });
+    setFlipNotice(null);
+    setSelection(EMPTY_SELECTION);
+    onSelectionChange(EMPTY_SELECTION);
   };
 
   return (
@@ -152,10 +163,11 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
         <div className={`bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-col flex-1 min-h-0 ${showSelectionView ? 'overflow-hidden' : 'px-6 py-6'}`}>
           {showSelectionView && (
             <TaxonomicSelectionView
-              initialPrefs={initialSelectionPrefs ?? {}}
+              initialPrefs={selection}
+              questionTypes={selectedTypes}
               regionCode={isDesktop ? regionCode : initialConfig.regionCode}
               recentDays={initialConfig.recentDays ?? 1}
-              onSave={prefs => { setSelectionMode('custom'); setShowSelectionView(false); onSelectionChange(prefs); }}
+              onSave={next => { setSelection(next); setShowSelectionView(false); onSelectionChange(next); }}
               onClose={() => setShowSelectionView(false)}
             />
           )}
@@ -263,7 +275,7 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
               <button
                 onClick={handleSelectAllBirds}
                 className={`flex-1 py-2 rounded-xl text-sm font-medium border transition-colors ${
-                  selectionMode === 'all'
+                  !usingSelections
                     ? 'bg-forest-600 border-forest-600 text-white'
                     : 'bg-white border-slate-300 text-slate-600 hover:border-forest-400'
                 }`}
@@ -271,9 +283,9 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
                 All Birds
               </button>
               <button
-                onClick={() => setShowSelectionView(true)}
+                onClick={() => { setFlipNotice(null); setShowSelectionView(true); }}
                 className={`flex-1 py-2 rounded-xl text-sm font-medium border transition-colors ${
-                  selectionMode === 'custom'
+                  usingSelections
                     ? 'bg-forest-600 border-forest-600 text-white'
                     : 'bg-white border-slate-300 text-slate-600 hover:border-forest-400'
                 }`}
@@ -281,6 +293,7 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
                 Life List Selections
               </button>
             </div>
+            {flipNotice && <p role="status" className="mt-2 text-xs text-amber-700">{flipNotice}</p>}
           </div>
           <div className="flex-1 min-h-4" />
 
@@ -294,6 +307,7 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
               {(['adaptive', 'random'] as GameMode[]).map(m => (
                 <button
                   key={m}
+                  disabled={usingSelections}
                   onClick={() => {
                     if (m === 'random' && mode !== 'random') {
                       setShowRandomWarning(true);
@@ -301,7 +315,7 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
                       setMode(m); notify({ mode: m });
                     }
                   }}
-                  className={`flex-1 py-2 rounded-lg text-sm font-medium border transition-colors capitalize ${
+                  className={`flex-1 py-2 rounded-lg text-sm font-medium border transition-colors capitalize disabled:opacity-40 disabled:pointer-events-none ${
                     mode === m
                       ? 'bg-sky-600 border-sky-600 text-white'
                       : 'bg-white border-slate-300 text-slate-600 hover:border-sky-400'
@@ -311,6 +325,9 @@ export function HomeScreen({ initialConfig, isDesktop, onStart, onProgress, onSi
                 </button>
               ))}
             </div>
+            {usingSelections && (
+              <p className="mt-2 text-xs text-slate-500">Life List Selections are asked in random order. Your progress still counts.</p>
+            )}
           </div>
 
           <p className="text-center text-xs text-slate-400 pt-4">

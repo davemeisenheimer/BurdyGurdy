@@ -3,6 +3,7 @@ import { isAbortLike } from '../lib/hostGate';
 import { cache } from '../cache';
 import { describeUpstreamFailure } from '../lib/upstreamError';
 import { USER_AGENT } from '../lib/userAgent';
+import { isTemplateImage, parseTemplateImages } from '../lib/wikiTemplateImages';
 
 const TTL       = 7 * 24 * 60 * 60 * 1000; // 7 days  - Wikipedia content is stable
 const EMPTY_TTL = 24 * 60 * 60 * 1000;     // 24 hours - every candidate answered and none had usable photos
@@ -153,6 +154,41 @@ async function fetchWikiAttribution(titles: string[], signal?: AbortSignal): Pro
   }
 }
 
+const TEMPLATE_IMAGES_TTL = 24 * 60 * 60 * 1000; // 24 hours
+const TEMPLATE_IMAGES_TIMEOUT_MS = 3_000;        // short: photo lookups wait on this
+let templateImages: Set<string> = new Set();     // last good answer, kept if a later lookup fails
+let templateImagesCheckAt = 0;
+let templateImagesInflight: Promise<Set<string>> | null = null;
+
+/**
+ * Images the "Bird song" box is using right now, so a swapped icon is never stored as a bird photo.
+ * Renders the template rather than listing its page's images, because the page also lists photos
+ * from its documentation examples. Never rejects: on failure it returns the last good answer.
+ */
+function getTemplateImages(): Promise<Set<string>> {
+  if (Date.now() < templateImagesCheckAt) return Promise.resolve(templateImages);
+  templateImagesInflight ??= (async () => {
+    try {
+      const res = await gatedGet(wikiGate, 'https://en.wikipedia.org/w/api.php', {
+        params: { action: 'parse', text: '{{Birdsong}}', contentmodel: 'wikitext', prop: 'images', format: 'json' },
+        headers: HEADERS,
+        timeout: TEMPLATE_IMAGES_TIMEOUT_MS,
+      });
+      const images = parseTemplateImages(res.data);
+      if (!images) throw new Error('unexpected response');
+      templateImages = images;
+      templateImagesCheckAt = Date.now() + TEMPLATE_IMAGES_TTL;
+    } catch (err) {
+      console.warn(`[wiki-photos] template image lookup failed: ${describeUpstreamFailure(err)}`);
+      templateImagesCheckAt = Date.now() + RETRY_TTL;
+    } finally {
+      templateImagesInflight = null;
+    }
+    return templateImages;
+  })();
+  return templateImagesInflight;
+}
+
 /**
  * Fetches high-quality bird photos from the Wikipedia article's media list.
  * Returns AttributedPhoto objects with CC attribution, excluding range maps,
@@ -170,10 +206,7 @@ export async function getWikipediaPhotos(sciName: string, comName: string, signa
 
   const EXCLUDE   = /range|distribution|map|license|plate|iucn|mhnt|flag|logo|icon|symbol|chart|graph|diagram|coat_of_arms|silhouette|feather/i;
   const PHOTO_EXT = /\.(jpg|jpeg|png)$/i;
-  // Known bad files that appear across many unrelated articles (e.g. via shared templates)
-  const BAD_FILES = new Set([
-    'Spiza_americana_male_94_231051626_13e01e8125_o_cropped_flipped.png',
-  ]);
+  const currentTemplateImages = getTemplateImages(); // runs alongside the article request
 
   // Per-candidate outcomes, logged in one line if no photos are found overall.
   const outcomes: string[] = [];
@@ -192,12 +225,12 @@ export async function getWikipediaPhotos(sciName: string, comName: string, signa
         srcset?: Array<{ src?: string }>;
       }> = res.data?.items ?? [];
 
+      const boxImages = await currentTemplateImages;
       const found: Array<{ title: string; url: string }> = [];
       for (const item of items) {
         if (!item.title || EXCLUDE.test(item.title)) continue;
         if (!PHOTO_EXT.test(item.title)) continue;
-        const basename = item.title.replace(/^File:/i, '');
-        if (BAD_FILES.has(basename)) continue;
+        if (isTemplateImage(item.title, boxImages)) continue;
 
         // Prefer original.source (full-res direct URL); fall back to the largest srcset entry.
         // Some Wikimedia items omit original.source and only provide srcset thumbnails.

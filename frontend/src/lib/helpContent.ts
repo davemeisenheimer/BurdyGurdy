@@ -35,6 +35,8 @@ export const HELP_CONTENT: Record<string, HelpEntry> = {
       'Filter the quiz to a specific birds. "All" includes every bird seen in your region, beginning with the most common.',
       'The Life List Selections option opens a view where you can manually select which birds to include in your quiz. This works '
       + 'best once you have mastered dozens of birds and have a few that you mix up and want to really drill down on.',
+      'Only birds on your life list for the question types you have chosen are offered. Every bird you select is asked once, in random order, '
+      + 'before any repeats, and your progress still counts. If you turn off a question type your selections were made for, the quiz goes back to All Birds.',
     ],
   },
   learningMode: {

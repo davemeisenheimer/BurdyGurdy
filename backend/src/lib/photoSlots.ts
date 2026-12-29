@@ -11,6 +11,8 @@
  * No I/O here: see services/photoStore.ts for persistence.
  */
 
+import { isTemplateImage } from './wikiTemplateImages';
+
 export type PhotoSource = 'inat' | 'wiki' | 'macaulay';
 export const PHOTO_SOURCES: readonly PhotoSource[] = ['macaulay', 'inat', 'wiki'];
 
@@ -112,16 +114,19 @@ export interface StoredRow {
   checked_at: string;
 }
 
-/** Converts raw `species_photos` rows into slots, ignoring rows with an unknown source or bad data. */
+/**
+ * Converts raw `species_photos` rows into slots, ignoring rows with an unknown source or bad data.
+ * Also drops template icons stored before they were blocked: slots are add-only, so a refresh won't.
+ */
 export function rowsToSlots<P extends SlotPhoto>(rows: StoredRow[]): Map<PhotoSource, StoredSlot<P>> {
   const slots = new Map<PhotoSource, StoredSlot<P>>();
   for (const row of rows) {
     if (!(PHOTO_SOURCES as readonly string[]).includes(row.source)) continue;
     const checkedAt = Date.parse(row.checked_at);
     if (Number.isNaN(checkedAt) || !Array.isArray(row.photos)) continue;
-    const photos = (row.photos as unknown[]).filter(
-      (p): p is P => !!p && typeof p === 'object' && typeof (p as { url?: unknown }).url === 'string',
-    );
+    const photos = (row.photos as unknown[])
+      .filter((p): p is P => !!p && typeof p === 'object' && typeof (p as { url?: unknown }).url === 'string')
+      .filter(p => typeof p.imageKey !== 'string' || !isTemplateImage(p.imageKey));
     slots.set(row.source as PhotoSource, { photos, checkedAt });
   }
   return slots;

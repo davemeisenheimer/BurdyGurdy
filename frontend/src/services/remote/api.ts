@@ -57,6 +57,7 @@ export async function fetchQuizQuestions(
   bannedAudioUrls: string[] = [],
   birderLevel?: string,
   speciesFilter: string[] = [],
+  selectionKeys: string[] = [],
 ): Promise<QuizQuestion[]> {
   const res = await api.post<QuizQuestion[]>('/quiz/questions', {
     regionCode,
@@ -74,6 +75,7 @@ export async function fetchQuizQuestions(
     bannedAudioUrls,
     birderLevel,
     speciesFilter,
+    selectionKeys,
   }, { timeout: CRITICAL_REQUEST_TIMEOUT_MS });
   return res.data;
 }

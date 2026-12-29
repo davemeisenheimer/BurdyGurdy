@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { db } from '../../lib/db';
-import type { QuizConfigPrefs } from '../../lib/settings';
+import { selectableRecords } from '../../lib/lifeListSelection';
+import type { LifeListSelection } from '../../lib/lifeListSelection';
 import { backfillProgressTaxonomy } from '../../services/local/progress';
-import type { BirdProgress, PriorityGroup } from '../../types';
+import type { BirdProgress, PriorityGroup, QuestionType } from '../../types';
 import { DialogGeneric } from '../ui/DialogGeneric';
 
 // ── Data model ────────────────────────────────────────────────────────────────
@@ -74,16 +75,14 @@ function buildHierarchy(records: BirdProgress[]): { orders: OrderEntry[]; orphan
   return { orders, orphans };
 }
 
-function initSelected(
-  records: BirdProgress[],
-  prefs: Pick<QuizConfigPrefs, 'selectedSpeciesCodes' | 'selectedFamilies' | 'selectedOrders'>,
-): Set<string> {
-  const codes    = new Set(prefs.selectedSpeciesCodes ?? []);
-  const families = new Set(prefs.selectedFamilies     ?? []);
-  const orders   = new Set(prefs.selectedOrders       ?? []);
-  if (codes.size === 0 && families.size === 0 && orders.size === 0) return new Set();
-  const selected = new Set<string>(codes);
+function initSelected(records: BirdProgress[], prefs: LifeListSelection): Set<string> {
+  const codes    = new Set(prefs.selectedSpeciesCodes);
+  const families = new Set(prefs.selectedFamilies);
+  const orders   = new Set(prefs.selectedOrders);
+  // Built from the listed records only, so saved picks that aren't in the list are never counted.
+  const selected = new Set<string>();
   for (const r of records) {
+    if (codes.has(r.speciesCode)) selected.add(r.speciesCode);
     if (r.familySciName && families.has(r.familySciName)) selected.add(r.speciesCode);
     if (r.order          && orders.has(r.order))          selected.add(r.speciesCode);
   }
@@ -190,7 +189,7 @@ function buildDialogBody(comName: string, priorityGroup: PriorityGroup | undefin
 
   return (
     <div className="space-y-2 text-sm text-slate-600">
-      <p>You haven't encountered <span className="font-semibold">{comName}</span> in a quiz yet.</p>
+      <p>You haven't encountered <span className="font-semibold">{comName}</span> in your selected question types yet.</p>
       <p>{whenText}</p>
       <p>Select it now to include it in your life list practice right away. When it first appears in a quiz, you'll see the ✨ New bird! badge.</p>
     </div>
@@ -200,8 +199,10 @@ function buildDialogBody(comName: string, priorityGroup: PriorityGroup | undefin
 // ── Props ─────────────────────────────────────────────────────────────────────
 
 interface Props {
-  initialPrefs: Pick<QuizConfigPrefs, 'selectedSpeciesCodes' | 'selectedFamilies' | 'selectedOrders'>;
-  onSave:  (prefs: { selectionMode: 'all' | 'custom'; selectedSpeciesCodes: string[]; selectedFamilies: string[]; selectedOrders: string[] }) => void;
+  initialPrefs: LifeListSelection;
+  /** Selected question types: only birds on the life list for at least one of these are offered. */
+  questionTypes: QuestionType[];
+  onSave:  (selection: LifeListSelection) => void;
   onClose: () => void;
   regionCode: string;
   recentDays: number;
@@ -209,7 +210,7 @@ interface Props {
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
-export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCode, recentDays }: Props) {
+export function TaxonomicSelectionView({ initialPrefs, questionTypes, onSave, onClose, regionCode, recentDays }: Props) {
   const [records,           setRecords]           = useState<BirdProgress[]>([]);
   const [loading,           setLoading]           = useState(true);
   const [selected,          setSelected]          = useState<Set<string>>(new Set());
@@ -233,7 +234,7 @@ export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCo
   useEffect(() => {
     (async () => {
       await backfillProgressTaxonomy();
-      const visible = (await db.progress.toArray()).filter(r => !r.excluded);
+      const visible = selectableRecords(await db.progress.toArray(), questionTypes);
       const { orders } = buildHierarchy(visible);
       const initialSelected = initSelected(visible, initialPrefs);
       const init = new Set<string>();
@@ -265,13 +266,13 @@ export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCo
 
       setLoading(false);
     })().catch(() => setLoading(false));
-  // initialPrefs, regionCode, recentDays are all stable (passed once on open)
+  // initialPrefs, questionTypes, regionCode, recentDays are all stable (passed once on open)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const { orders, orphans } = useMemo(() => buildHierarchy(records), [records]);
 
-  // Species that are seeded in the palette but have never appeared in a quiz.
+  // Species that are seeded in the palette but have never been asked in these question types.
   const unintroducedCodes = useMemo(() => {
     const introduced = new Set(records.filter(r => r.lastAsked > 0).map(r => r.speciesCode));
     return new Set(records.map(r => r.speciesCode).filter(c => !introduced.has(c)));
@@ -375,7 +376,8 @@ export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCo
   const handleBack = () => {
     if (loading) { onClose(); return; }
     const savePrefs = computeSavePrefs(selected, orders);
-    onSave({ selectionMode: 'custom', ...savePrefs });
+    // With nothing selected there is no round to play, so fall back to All Birds.
+    onSave({ selectionMode: selected.size > 0 ? 'custom' : 'all', ...savePrefs, selectionTypes: questionTypes });
   };
 
   const selectedCount = selected.size;
@@ -396,7 +398,7 @@ export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCo
 
       {/* Instructions */}
       <div className="shrink-0 px-4 py-2 bg-sky-50 border-b border-sky-100">
-        <p className="text-xs text-sky-700">Select whole bird groups, or expand a group to pick individual species.</p>
+        <p className="text-xs text-sky-700">Showing birds on your life list for the question types you've chosen. Select whole bird groups, or expand a group to pick individual species.</p>
       </div>
 
       {/* Select All / None + Search */}
@@ -431,7 +433,7 @@ export function TaxonomicSelectionView({ initialPrefs, onSave, onClose, regionCo
 
         {!loading && orders.length === 0 && orphans.length === 0 && (
           <p className="text-slate-400 text-center py-12 text-sm">
-            No progress records yet. Play some rounds first.
+            No birds on your life list for these question types yet. Play some rounds first.
           </p>
         )}
 

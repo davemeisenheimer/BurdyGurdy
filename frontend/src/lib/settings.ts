@@ -90,6 +90,8 @@ export interface QuizConfigPrefs {
   selectedSpeciesCodes?: string[];
   selectedFamilies?: string[];
   selectedOrders?: string[];
+  /** Question types that were active when the selection was made. */
+  selectionTypes?: string[];
 }
 
 export async function loadQuizPrefs(): Promise<QuizConfigPrefs> {

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import type { QuizConfig, BirdProgress, CachedSpecies, FieldId, QuestionType } from './types';
 import { HomeScreen } from './components/screens/HomeScreen';
 import { QuizScreen } from './components/screens/QuizScreen';
@@ -25,7 +25,9 @@ import { DialogGeneric } from './components/ui/DialogGeneric';
 import { useQuiz } from './hooks/useQuiz';
 import { useNotifications } from './hooks/useNotifications';
 import { loadSettings, saveSettings, loadQuizPrefs, saveQuizPrefs, resetUserSettings, loadFocusStruggling, saveFocusStruggling, incrementMasteryDialogCount, DEFAULTS as SETTINGS_DEFAULTS, STAY_SIGNED_IN_KEY } from './lib/settings';
-import type { AppSettings, QuizConfigPrefs } from './lib/settings';
+import type { AppSettings } from './lib/settings';
+import { EMPTY_SELECTION, effectiveMode, selectionFromPrefs } from './lib/lifeListSelection';
+import type { LifeListSelection } from './lib/lifeListSelection';
 import { findEarnedAward, getVictorySeen, mergeVictorySeen, getVictoryLog, mergeVictoryLog, describeMastery, describeWindow, computeChallengeSnapshot, storeChallengeSnapshot } from './lib/victory';
 import type { AwardTier, VictoryLogEntry } from './lib/victory';
 import { locateRegion } from './services/remote/api';
@@ -132,7 +134,7 @@ export default function App() {
   const [friendProgressName, setFriendProgressName]       = useState('');
   const [friendVictoryLog, setFriendVictoryLog]           = useState<VictoryLogEntry[]>([]);
   const [hasPendingInvites, setHasPendingInvites]         = useState(false);
-  const [selectionPrefs, setSelectionPrefs] = useState<Pick<QuizConfigPrefs, 'selectionMode' | 'selectedSpeciesCodes' | 'selectedFamilies' | 'selectedOrders'>>({ selectionMode: 'all', selectedSpeciesCodes: [], selectedFamilies: [], selectedOrders: [] });
+  const [selectionPrefs, setSelectionPrefs] = useState<LifeListSelection>(EMPTY_SELECTION);
   const [syncVersion, setSyncVersion]           = useState(0);
   const [cloudSyncing, setCloudSyncing]         = useState(false);
   const cloudSyncingRef  = useRef(false);
@@ -171,12 +173,7 @@ export default function App() {
       ...(prefs.groupId           ? { groupId: prefs.groupId }                                           : {}),
     });
     setFocusStruggling(focus);
-    setSelectionPrefs({
-      selectionMode:        prefs.selectionMode        ?? 'all',
-      selectedSpeciesCodes: prefs.selectedSpeciesCodes ?? [],
-      selectedFamilies:     prefs.selectedFamilies     ?? [],
-      selectedOrders:       prefs.selectedOrders       ?? [],
-    });
+    setSelectionPrefs(selectionFromPrefs(prefs));
     setIsInitialized(true);
     backfillProgressTaxonomy().catch(() => { /* non-fatal */ });
   }, []);
@@ -198,7 +195,10 @@ export default function App() {
   } = useNotifications({ user, screen, onViewNotifications: () => setScreen('notifications') });
 
   const isAdmin = user?.user_metadata?.is_admin === true;
-  const { state, currentQuestion, isCorrect, currentFavourited, currentExcluded, revealPhotos, revealRangeMapUrl, revealSightings, revealPhotosUnavailable, questionPhoto, questionPhotoFetching, roundLevelUps, roundNoLongerStruggling, isFirstEncounter, currentMastery, pendingFastTrack, startQuiz, submitAnswer, toggleFavourite, toggleExcluded, nextQuestion, confirmFastTrack, removeOptionalPhoto } = useQuiz(config, settings.randomizeQuestionPhotos, user?.id, settings.birderLevel, settings.alwaysFastTrack);
+  // The learning mode rounds are actually played in: Life List Selections override the user's setting.
+  const roundMode   = effectiveMode(config.mode, selectionPrefs.selectionMode);
+  const roundConfig = useMemo(() => ({ ...config, mode: roundMode }), [config, roundMode]);
+  const { state, currentQuestion, isCorrect, currentFavourited, currentExcluded, revealPhotos, revealRangeMapUrl, revealSightings, revealPhotosUnavailable, questionPhoto, questionPhotoFetching, roundLevelUps, roundNoLongerStruggling, isFirstEncounter, currentMastery, pendingFastTrack, startQuiz, submitAnswer, toggleFavourite, toggleExcluded, nextQuestion, confirmFastTrack, removeOptionalPhoto } = useQuiz(roundConfig, settings.randomizeQuestionPhotos, user?.id, settings.birderLevel, settings.alwaysFastTrack);
 
   // Reset mastery-fact tracking at the start of each new round
   useEffect(() => {
@@ -279,12 +279,7 @@ export default function App() {
       ...(mergedPrefs.regionCode        ? { regionCode: mergedPrefs.regionCode }                                     : {}),
       ...(mergedPrefs.groupId           ? { groupId: mergedPrefs.groupId }                                           : {}),
     }));
-    setSelectionPrefs({
-      selectionMode:        mergedPrefs.selectionMode        ?? 'all',
-      selectedSpeciesCodes: mergedPrefs.selectedSpeciesCodes ?? [],
-      selectedFamilies:     mergedPrefs.selectedFamilies     ?? [],
-      selectedOrders:       mergedPrefs.selectedOrders       ?? [],
-    });
+    setSelectionPrefs(selectionFromPrefs(mergedPrefs));
     await mergeVictorySeen(remote.victorySeen);
     await mergeVictoryLog(remote.victoryLog);
   };
@@ -387,8 +382,12 @@ export default function App() {
 
   const handleQuizPrefsChange = async (prefs: { questionTypes: QuizConfig['questionTypes']; mode: QuizConfig['mode']; questionsPerRound: number; groupId: string; regionCode: string }) => {
     const existing = await loadQuizPrefs();
-    const newPrefs = { ...existing, questionTypes: prefs.questionTypes, mode: prefs.mode, questionsPerRound: prefs.questionsPerRound, groupId: prefs.groupId, regionCode: prefs.regionCode };
+    const changed = { ...existing, questionTypes: prefs.questionTypes, mode: prefs.mode, questionsPerRound: prefs.questionsPerRound, groupId: prefs.groupId, regionCode: prefs.regionCode };
+    // Changing question types can flip Life List Selections back to All Birds.
+    const selection = selectionFromPrefs(changed);
+    const newPrefs = { ...changed, selectionMode: selection.selectionMode };
     await saveQuizPrefs(newPrefs);
+    setSelectionPrefs(selection);
     setConfig(c => ({ ...c, ...newPrefs }));
     if (user) {
       uploadSettings(user.id, settings, newPrefs).catch(() => {});
@@ -396,7 +395,7 @@ export default function App() {
     }
   };
 
-  const handleSelectionChange = async (newSelectionPrefs: { selectionMode: 'all' | 'custom'; selectedSpeciesCodes: string[]; selectedFamilies: string[]; selectedOrders: string[] }) => {
+  const handleSelectionChange = async (newSelectionPrefs: LifeListSelection) => {
     const existing = await loadQuizPrefs();
     await saveQuizPrefs({ ...existing, ...newSelectionPrefs });
     setSelectionPrefs(newSelectionPrefs);
@@ -507,12 +506,7 @@ export default function App() {
                 ...(mergedPrefs.regionCode        ? { regionCode: mergedPrefs.regionCode }                                     : {}),
                 ...(mergedPrefs.groupId           ? { groupId: mergedPrefs.groupId }                                           : {}),
               }));
-              setSelectionPrefs({
-                selectionMode:        mergedPrefs.selectionMode        ?? 'all',
-                selectedSpeciesCodes: mergedPrefs.selectedSpeciesCodes ?? [],
-                selectedFamilies:     mergedPrefs.selectedFamilies     ?? [],
-                selectedOrders:       mergedPrefs.selectedOrders       ?? [],
-              });
+              setSelectionPrefs(selectionFromPrefs(mergedPrefs));
               await mergeVictorySeen(remote.victorySeen);
               await mergeVictoryLog(remote.victoryLog);
             } else if (isNewSignIn) {
@@ -642,7 +636,7 @@ export default function App() {
       })
       .catch(() => {});
     sessionRoundsRef.current += 1;
-    if (user && config.mode !== 'random') {
+    if (user && roundMode !== 'random') {
       uploadProgress(user.id).catch(() => {});
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1108,8 +1102,7 @@ export default function App() {
           onAuthClick={() => setShowAuth(true)}
           onSignOut={performSignOut}
           onQuizPrefsChange={handleQuizPrefsChange}
-          initialSelectionMode={selectionPrefs.selectionMode}
-          initialSelectionPrefs={selectionPrefs}
+          initialSelection={selectionPrefs}
           onSelectionChange={handleSelectionChange}
         />
       )}
@@ -1143,7 +1136,7 @@ export default function App() {
           onRecentProgress={() => { setRecentProgressBack('progress'); setScreen('recentprogress'); }}
           syncKey={syncVersion}
           onHistoryCleared={() => {
-            setSelectionPrefs({ selectionMode: 'all', selectedSpeciesCodes: [], selectedFamilies: [], selectedOrders: [] });
+            setSelectionPrefs(EMPTY_SELECTION);
           }}
           onRegionRefresh={handleRegionRefresh}
         />
@@ -1170,12 +1163,7 @@ export default function App() {
               deleteCloudProgressRecords(user.id, deleted).catch(() => {});
               uploadProgress(user.id).catch(() => {});
             }
-            loadQuizPrefs().then(p => setSelectionPrefs({
-              selectionMode:        p.selectionMode        ?? 'all',
-              selectedSpeciesCodes: p.selectedSpeciesCodes ?? [],
-              selectedFamilies:     p.selectedFamilies     ?? [],
-              selectedOrders:       p.selectedOrders       ?? [],
-            })).catch(() => {});
+            loadQuizPrefs().then(p => setSelectionPrefs(selectionFromPrefs(p))).catch(() => {});
           }}
           user={user}
           onInstallApp={handleInstallApp}
@@ -1222,7 +1210,7 @@ export default function App() {
           currentIndex={state.currentIndex}
           totalQuestions={state.questions.length}
           score={state.score}
-          isAdaptive={config.mode === 'adaptive'}
+          isAdaptive={roundMode === 'adaptive'}
           isFavourited={currentFavourited}
           isExcluded={currentExcluded}
           revealPhotos={revealPhotos}

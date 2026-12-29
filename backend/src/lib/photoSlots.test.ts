@@ -152,4 +152,13 @@ describe('rowsToSlots', () => {
     const slots = rowsToSlots([{ source: 'inat', photos: [{ url: 'a' }, { nope: 1 }, null], checked_at: '2026-01-01T00:00:00Z' }]);
     expect(slots.get('inat')?.photos).toEqual([{ url: 'a' }]);
   });
+
+  it('drops stored template icons and keeps the other photos', () => {
+    const slots = rowsToSlots([{
+      source: 'wiki',
+      photos: [photo('a', 'Hooded_Merganser_pair.JPG'), photo('b', 'Dickcissel_(48404080461)_transparent_crop.png')],
+      checked_at: '2026-01-01T00:00:00Z',
+    }]);
+    expect(slots.get('wiki')?.photos).toEqual([photo('a', 'Hooded_Merganser_pair.JPG')]);
+  });
 });

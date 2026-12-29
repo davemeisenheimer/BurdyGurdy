@@ -18,6 +18,7 @@ import {
   setExcluded, getExcluded, getAdaptiveParams,
   maintainLevel0Palette, fastTrackToHard,
 } from '../services/local/progress';
+import { effectiveMode, selectionFromPrefs, selectionQuestionKeys } from '../lib/lifeListSelection';
 import { isStrugglingByWindow } from '../lib/struggling';
 import { birderLevelToInitialMastery } from '../lib/mastery';
 import { getRegionSpecies } from '../services/local/region';
@@ -262,8 +263,26 @@ export function useQuiz(config: QuizConfig, randomizeQuestionPhotos = false, use
       let strugglingKeys: string[] = [];
 
       const back = cfg.recentDays ?? 30;
-      if (cfg.mode === 'adaptive') {
-        if (cfg.onlyStruggling) {
+
+      // Life List Selections: ask exactly the selected birds, at random. This takes priority over
+      // struggling-only mode and doesn't add new birds to the learning palette.
+      const selection       = selectionFromPrefs(await loadQuizPrefs());
+      const isSelection     = selection.selectionMode === 'custom';
+      const onlyStruggling  = !!cfg.onlyStruggling && !isSelection;
+      const selectionKeys   = isSelection
+        ? selectionQuestionKeys(await db.progress.toArray(), selection, cfg.questionTypes)
+        : [];
+      const speciesFilter   = [...new Set(selectionKeys.map(k => k.split(':')[0]))];
+      if (isSelection && selectionKeys.length === 0) {
+        setState(s => ({
+          ...s, status: 'error',
+          error: 'None of your Life List Selections can be asked with these question types. Update your selections or switch to All Birds.',
+        }));
+        return;
+      }
+
+      if (effectiveMode(cfg.mode, selection.selectionMode) === 'adaptive') {
+        if (onlyStruggling || isSelection) {
           // Warm the region cache without promoting new birds into the learning palette
           await getRegionSpecies(cfg.regionCode, back);
         } else {
@@ -279,7 +298,7 @@ export function useQuiz(config: QuizConfig, randomizeQuestionPhotos = false, use
         historyKeys         = params.historyKeys;
         strugglingKeys      = params.strugglingKeys;
 
-        if (cfg.onlyStruggling) {
+        if (onlyStruggling) {
           const allRecords = await db.progress.toArray();
           const strugglingSpecies = new Set(
             allRecords
@@ -309,26 +328,6 @@ export function useQuiz(config: QuizConfig, randomizeQuestionPhotos = false, use
         .filter(m => m.mediaType === 'audio')
         .map(m => m.url);
 
-      // Resolve species filter for custom selection mode.
-      let speciesFilter: string[] = [];
-      {
-        const prefs = await loadQuizPrefs();
-        if (prefs.selectionMode === 'custom') {
-          const selectedCodes    = new Set(prefs.selectedSpeciesCodes  ?? []);
-          const selectedFamilies = new Set(prefs.selectedFamilies      ?? []);
-          const selectedOrders   = new Set(prefs.selectedOrders        ?? []);
-          if (selectedCodes.size > 0 || selectedFamilies.size > 0 || selectedOrders.size > 0) {
-            const allRecords = await db.progress.toArray();
-            const resolved = new Set<string>(selectedCodes);
-            for (const r of allRecords) {
-              if (selectedFamilies.size > 0 && r.familySciName && selectedFamilies.has(r.familySciName)) resolved.add(r.speciesCode);
-              if (selectedOrders.size > 0   && r.order          && selectedOrders.has(r.order))           resolved.add(r.speciesCode);
-            }
-            speciesFilter = [...resolved];
-          }
-        }
-      }
-
       const questions = await fetchQuizQuestions(
         cfg.regionCode,
         cfg.questionsPerRound,
@@ -345,6 +344,7 @@ export function useQuiz(config: QuizConfig, randomizeQuestionPhotos = false, use
         bannedAudioUrls,
         birderLevel,
         speciesFilter,
+        selectionKeys,
       );
 
       if (questions.length === 0) {
